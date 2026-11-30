@@ -1,0 +1,59 @@
+# Swades AI canonical gitleaks config (used by .github/workflows/secret-scan.yml and pre-commit hooks).
+# Keeps all built-in gitleaks rules and adds custom detectors for Swades AI providers.
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "gohighlevel-private-integration-token"
+description = "GoHighLevel private integration token"
+regex = '''\bpit-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b'''
+keywords = ["pit-"]
+
+# OpenMic private API keys (#400). Public `omic_pub_` keys are safe in client bundles.
+[[rules]]
+id = "openmic-private-api-key"
+description = "OpenMic private API key"
+regex = '''\bomic_[0-9a-f]{36}\b'''
+keywords = ["omic_"]
+
+# Plaintext SIP trunk credentials (openmic-platform#889).
+[[rules]]
+id = "sip-trunk-auth-password"
+description = "Plaintext SIP trunk authentication password"
+regex = '''(?i)["']?(?:auth|sip|trunk)_password["']?\s*[:=]\s*("(?:\\.|[^"\r\n]){8,}"|'(?:\\.|[^'\r\n]){8,}'|[^\s"'`,;{}[\]()]{8,})'''
+secretGroup = 1
+keywords = ["auth_password", "sip_password", "trunk_password"]
+[rules.allowlist]
+description = "Exclude test, fixture, doc, example paths and obvious placeholders or env lookups"
+paths = [
+  '''(^|/)tests?/''',
+  '''(^|/)__tests__/''',
+  '''\.test\.[^/]+$''',
+  '''\.spec\.[^/]+$''',
+  '''(^|/)test_[^/]+\.py$''',
+  '''\.(example|sample|template|md)$''',
+]
+regexes = [
+  '''(?i)(example|dummy|fake|test|placeholder|changeme|your_)''',
+  '''\$\{''',
+  '''(?i)process\.env''',
+  '''(?i)os\.getenv''',
+]
+
+[[rules]]
+id = "twilio-sip-trunk-sid"
+description = "Twilio SIP Trunk SID"
+regex = '''(?i:["']?trunk_sid["']?)\s*[:=]\s*["']?(TK[0-9a-f]{32})\b["']?'''
+secretGroup = 1
+keywords = ["trunk_sid"]
+[rules.allowlist]
+description = "Exclude test, fixture, doc, and example paths"
+paths = [
+  '''(^|/)tests?/''',
+  '''(^|/)__tests__/''',
+  '''\.test\.[^/]+$''',
+  '''\.spec\.[^/]+$''',
+  '''(^|/)test_[^/]+\.py$''',
+  '''\.(example|sample|template|md)$''',
+]

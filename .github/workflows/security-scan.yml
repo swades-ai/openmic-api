@@ -1,0 +1,217 @@
+# Free OSS security suite running on RunsOn AWS spot runners ($0 on GitHub).
+# Replaces paid GHAS Code Security ($120/mo) and Secret Protection ($114-133/mo):
+# 1. TruffleHog OSS (--results=verified): live-verifies secrets (AWS/Stripe/Twilio/GCP/OpenAI) and fails PRs.
+# 2. Opengrep OSS (SAST): replaces CodeQL; diff-aware on PRs (blocks new ERROR findings), full audit weekly.
+# 3. Trivy OSS (SCA + IaC): scans lockfiles, Dockerfiles, and Terraform for fixable CRITICAL/HIGH issues.
+name: Security Scan (OSS on RunsOn)
+
+on:
+  pull_request:
+  push:
+    branches: [main, staging-aws, staging-dev]
+  schedule:
+    # Weekly full-repo audit (Monday 06:00 UTC) for SOC 2 / HIPAA evidence
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-scan-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  trufflehog-verified-secrets:
+    name: Secret Validity Scan (TruffleHog OSS)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install TruffleHog v3.100.1
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/trufflesecurity/trufflehog/main/scripts/install.sh \
+            | sudo sh -s -- -b /usr/local/bin v3.100.1
+      - name: Scan for live-verified secrets
+        run: |
+          set -o pipefail
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            BASE_SHA="${{ github.event.pull_request.base.sha }}"
+            echo "Scanning PR diff since ${BASE_SHA} for live-verified secrets..."
+            trufflehog git file://. \
+              --since-commit "$BASE_SHA" \
+              --branch HEAD \
+              --results=verified \
+              --fail \
+              --no-update
+          else
+            printf '%s\n' '\.git' 'node_modules' '\.next' 'dist' 'build' > /tmp/th-exclude.txt
+            trufflehog filesystem . \
+              --exclude-paths=/tmp/th-exclude.txt \
+              --results=verified \
+              --fail \
+              --no-update
+          fi
+
+  sast-opengrep:
+    name: SAST Code Security (Opengrep OSS)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install Opengrep v2.1.0 & community security rules
+        run: |
+          curl -sSfL -o /tmp/opengrep https://github.com/opengrep/opengrep/releases/download/v2.1.0/opengrep_linux_x86
+          chmod +x /tmp/opengrep
+          git clone --depth 1 https://github.com/opengrep/opengrep-rules.git /tmp/opengrep-rules
+      - name: Run Opengrep security rules
+        run: |
+          set +e
+          RULE_DIRS=(
+            /tmp/opengrep-rules/typescript/lang/security
+            /tmp/opengrep-rules/typescript/react/security
+            /tmp/opengrep-rules/javascript/lang/security
+            /tmp/opengrep-rules/javascript/express/security
+            /tmp/opengrep-rules/javascript/jsonwebtoken/security
+            /tmp/opengrep-rules/python/lang/security
+            /tmp/opengrep-rules/python/fastapi/security
+            /tmp/opengrep-rules/python/boto3/security
+            /tmp/opengrep-rules/python/jwt/security
+            /tmp/opengrep-rules/dockerfile/security
+            /tmp/opengrep-rules/terraform/aws/security
+          )
+          RULE_ARGS=()
+          for d in "${RULE_DIRS[@]}"; do
+            if [ -d "$d" ]; then
+              RULE_ARGS+=(--config "$d")
+            fi
+          done
+          EXTRA_ARGS=()
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            EXTRA_ARGS+=(--baseline-commit "${{ github.event.pull_request.base.sha }}" --error)
+          fi
+          /tmp/opengrep scan \
+            "${RULE_ARGS[@]}" \
+            "${EXTRA_ARGS[@]}" \
+            --severity ERROR \
+            --exclude 'node_modules' \
+            --exclude 'dist' \
+            --exclude 'build' \
+            --exclude '.next' \
+            --exclude '*.test.*' \
+            --exclude '*.spec.*' \
+            --exclude '__tests__' \
+            --json-output opengrep-report.json \
+            --sarif-output opengrep-report.sarif \
+            .
+          RC=$?
+          python3 - << 'PY'
+          import json, os
+          try:
+              data = json.load(open("opengrep-report.json"))
+              results = data.get("results", [])
+          except Exception:
+              results = []
+          lines = [
+              "### Opengrep OSS SAST Summary",
+              f"- **ERROR-severity findings:** `{len(results)}`",
+              "",
+          ]
+          if results:
+              lines.append("| Rule | File | Line | Message |")
+              lines.append("|---|---|---|---|")
+              for r in results[:30]:
+                  rule = r.get("check_id", "").split(".")[-1]
+                  path = r.get("path", "")
+                  line = r.get("start", {}).get("line", "")
+                  msg = (r.get("extra", {}).get("message", "") or "").replace("\n", " ").replace("|", "/")[:140]
+                  lines.append(f"| `{rule}` | `{path}` | {line} | {msg} |")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+              f.write("\n".join(lines) + "\n")
+          PY
+          exit "$RC"
+      - name: Upload Opengrep SARIF & JSON evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: opengrep-sast-report
+          path: |
+            opengrep-report.json
+            opengrep-report.sarif
+          retention-days: 90
+          if-no-files-found: ignore
+
+  trivy-sca-iac:
+    name: Dependency & IaC Scan (Trivy OSS)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run Trivy filesystem & IaC scan
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln,misconfig
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          format: json
+          output: trivy-report.json
+          exit-code: '0'
+      - name: Summarize Trivy findings
+        run: |
+          python3 - << 'PY'
+          import json, os
+          from collections import Counter
+          try:
+              data = json.load(open("trivy-report.json"))
+          except Exception:
+              data = {}
+          vulns, misconfigs = [], []
+          for res in data.get("Results", []) or []:
+              target = res.get("Target", "")
+              for v in res.get("Vulnerabilities", []) or []:
+                  vulns.append((v.get("Severity", ""), v.get("VulnerabilityID", ""), v.get("PkgName", ""), v.get("InstalledVersion", ""), v.get("FixedVersion", ""), target))
+              for m in res.get("Misconfigurations", []) or []:
+                  misconfigs.append((m.get("Severity", ""), m.get("ID", ""), m.get("Title", ""), target))
+          vc = Counter(v[0] for v in vulns)
+          mc = Counter(m[0] for m in misconfigs)
+          lines = [
+              "### Trivy OSS Dependency & IaC Summary (Fixable CRITICAL/HIGH)",
+              f"- **Vulnerabilities:** CRITICAL=`{vc['CRITICAL']}`, HIGH=`{vc['HIGH']}`",
+              f"- **IaC / Dockerfile Misconfigurations:** CRITICAL=`{mc['CRITICAL']}`, HIGH=`{mc['HIGH']}`",
+              "",
+          ]
+          if vulns:
+              lines += ["#### Top Fixable Vulnerabilities", "| Severity | CVE | Package | Installed -> Fixed | Target |", "|---|---|---|---|---|"]
+              for sev, vid, pkg, inst, fix, tgt in sorted(vulns, key=lambda x: (0 if x[0] == "CRITICAL" else 1, x[1]))[:25]:
+                  lines.append(f"| **{sev}** | `{vid}` | `{pkg}` | `{inst}` -> `{fix}` | `{tgt}` |")
+          if misconfigs:
+              lines += ["", "#### Top IaC Misconfigurations", "| Severity | ID | Title | Target |", "|---|---|---|---|"]
+              for sev, mid, title, tgt in sorted(misconfigs, key=lambda x: (0 if x[0] == "CRITICAL" else 1, x[1]))[:20]:
+                  lines.append(f"| **{sev}** | `{mid}` | {title.replace('|', '/')[:120]} | `{tgt}` |")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+              f.write("\n".join(lines) + "\n")
+          PY
+      - name: Generate CycloneDX SBOM (Trivy OSS)
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          format: cyclonedx
+          output: sbom.cdx.json
+          exit-code: '0'
+      - name: Upload Trivy JSON & CycloneDX SBOM evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: trivy-sca-iac-sbom-report
+          path: |
+            trivy-report.json
+            sbom.cdx.json
+          retention-days: 90
+          if-no-files-found: ignore
